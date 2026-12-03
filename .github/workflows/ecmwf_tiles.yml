@@ -1,0 +1,39 @@
+name: Generate ECMWF Weather Tiles to Cloudflare R2
+
+on:
+  schedule:
+    # هر ۶ ساعت یک‌بار (۴:۴۵، ۱۰:۴۵، ۱۶:۴۵، ۲۲:۴۵ به وقت ایران)
+    - cron: '15 1,7,13,19 * * *'
+  workflow_dispatch:
+
+jobs:
+  build-and-upload-tiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system eccodes library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeccodes-dev libeccodes-tools
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r ecmwf-tile-pipeline/requirements.txt
+
+      - name: Download ECMWF OpenData, render tiles & upload to R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: python ecmwf-tile-pipeline/generate_ecmwf_tiles.py
