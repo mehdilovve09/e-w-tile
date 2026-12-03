@@ -277,11 +277,16 @@ def main():
     run_id = run_dt_utc.strftime("%Y%m%d_%H%M")
     print(f"Downloaded ECMWF run: {run_id}")
 
-    # خواندن متغیرها با cfgrib بر اساس سطح (surface / meanSea / heightAboveGround)
+    # خواندن متغیرها با cfgrib بر اساس سطح (surface / entireAtmosphere / meanSea / heightAboveGround)
     ds_surf = xr.open_dataset(
         grib_path,
         engine="cfgrib",
         backend_kwargs={"filter_by_keys": {"typeOfLevel": "surface"}, "indexpath": ""},
+    )
+    ds_tcc = xr.open_dataset(
+        grib_path,
+        engine="cfgrib",
+        backend_kwargs={"filter_by_keys": {"typeOfLevel": "entireAtmosphere"}, "indexpath": ""},
     )
     ds_msl = xr.open_dataset(
         grib_path,
@@ -305,6 +310,7 @@ def main():
         return ds.sel(latitude=lat_slice, longitude=slice(LON_MIN - 2, LON_MAX + 2))
 
     ds_surf = crop(ds_surf)
+    ds_tcc = crop(ds_tcc)
     ds_msl = crop(ds_msl)
     ds_10m = crop(ds_10m)
     ds_2m = crop(ds_2m)
@@ -319,7 +325,8 @@ def main():
         dt_h = STEPS_HOURS[i] - STEPS_HOURS[i - 1]
         precip_rate[i] = np.maximum(0.0, (tp_all[i] - tp_all[i - 1]) / dt_h)
 
-    tcc_pct = np.clip(ds_surf["tcc"].values * 100.0, 0.0, 100.0)
+    tcc_raw = ds_tcc["tcc"].values
+    tcc_pct = np.clip(tcc_raw * 100.0 if np.nanmax(tcc_raw) <= 1.5 else tcc_raw, 0.0, 100.0)
     temp_c = ds_2m["t2m"].values - 273.15
     msl_hpa = ds_msl["msl"].values / 100.0
     u10 = ds_10m["u10"].values
