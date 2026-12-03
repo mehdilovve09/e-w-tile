@@ -14,9 +14,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
 import boto3
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
 from ecmwf.opendata import Client
@@ -194,29 +191,28 @@ def render_wind_tile(
 def render_pressure_tile(
     msl_hpa: np.ndarray, lats: np.ndarray, lons: np.ndarray, z: int, x: int, y: int
 ) -> Image.Image:
+    """رسم سریع خطوط هم‌فشار (Isobars) با محاسبه گرادیان برداری NumPy."""
     p_px = sample_grid_mercator(msl_hpa, lats, lons, z, x, y)
     if np.all(np.isnan(p_px)):
         return Image.new("RGBA", (256, 256), (0, 0, 0, 0))
 
-    fig = plt.figure(figsize=(2.56, 2.56), dpi=100)
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_axis_off()
-    fig.patch.set_alpha(0.0)
-    ax.patch.set_alpha(0.0)
+    step = 4.0 if z <= 4 else 2.0
+    gy, gx = np.gradient(p_px)
+    grad = np.maximum(np.hypot(gx, gy), 1e-4)
 
-    levels = np.arange(960, 1052, 4 if z <= 4 else 2)
-    # برعکس کردن محور Y برای تطابق با تصویر
-    cs = ax.contour(p_px[::-1, :], levels=levels, colors="#1E293B", linewidths=1.3, alpha=0.85)
-    if z >= 5:
-        ax.clabel(cs, inline=True, fontsize=7, fmt="%d", colors="#0F172A")
+    mod = np.mod(p_px, step)
+    dist_hpa = np.minimum(mod, step - mod)
+    dist_px = dist_hpa / grad
 
-    buf_path = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-    buf_path.close()
-    fig.savefig(buf_path.name, transparent=True, dpi=100)
-    plt.close(fig)
-    img = Image.open(buf_path.name).convert("RGBA")
-    os.unlink(buf_path.name)
-    return img
+    alpha = np.clip((1.35 - dist_px) * 210.0, 0.0, 220.0)
+    alpha = np.where(np.isnan(p_px), 0.0, alpha).astype(np.uint8)
+
+    rgba = np.zeros((256, 256, 4), dtype=np.uint8)
+    rgba[..., 0] = 30
+    rgba[..., 1] = 41
+    rgba[..., 2] = 59
+    rgba[..., 3] = alpha
+    return Image.fromarray(rgba, mode="RGBA")
 
 
 def upload_directory_to_r2(local_dir: str, prefix: str) -> None:
@@ -252,7 +248,7 @@ def upload_directory_to_r2(local_dir: str, prefix: str) -> None:
             ExtraArgs={"ContentType": ctype, "CacheControl": cache_ctrl},
         )
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=32) as pool:
         futures = [pool.submit(_upload, item) for item in files_to_upload]
         for fut in as_completed(futures):
             fut.result()
@@ -277,7 +273,6 @@ def main():
     run_id = run_dt_utc.strftime("%Y%m%d_%H%M")
     print(f"Downloaded ECMWF run: {run_id}")
 
-    # خواندن متغیرها با cfgrib بر اساس سطح (surface / entireAtmosphere / meanSea / heightAboveGround)
     ds_surf = xr.open_dataset(
         grib_path,
         engine="cfgrib",
@@ -304,7 +299,6 @@ def main():
         backend_kwargs={"filter_by_keys": {"typeOfLevel": "heightAboveGround", "level": 2}, "indexpath": ""},
     )
 
-    # برش محدوده جغرافیایی ایران و خاورمیانه (با حاشیه امن)
     def crop(ds):
         lat_slice = slice(LAT_MAX + 2, LAT_MIN - 2) if ds.latitude[0] > ds.latitude[-1] else slice(LAT_MIN - 2, LAT_MAX + 2)
         return ds.sel(latitude=lat_slice, longitude=slice(LON_MIN - 2, LON_MAX + 2))
@@ -318,8 +312,7 @@ def main():
     lats = ds_surf.latitude.values.astype(np.float64)
     lons = ds_surf.longitude.values.astype(np.float64)
 
-    # تبدیل بارش تجمعی (متر) به نرخ ساعتی (mm/h)
-    tp_all = ds_surf["tp"].values * 1000.0  # mm تجمعی
+    tp_all = ds_surf["tp"].values * 1000.0
     precip_rate = np.zeros_like(tp_all)
     for i in range(1, len(STEPS_HOURS)):
         dt_h = STEPS_HOURS[i] - STEPS_HOURS[i - 1]
@@ -351,38 +344,33 @@ def main():
             x_max, y_min = deg2tile(LAT_MAX, LON_MAX, z)
             for x in range(x_min, x_max + 1):
                 for y in range(y_min, y_max + 1):
-                    # ۱) بارندگی
                     p_px = sample_grid_mercator(precip_rate[i], lats, lons, z, x, y)
                     p_img = Image.fromarray(colorize_lut(p_px, PRECIP_STOPS), mode="RGBA")
                     p_out = os.path.join(out_dir, "runs", run_id, step_dir, "precip", str(z), str(x))
                     os.makedirs(p_out, exist_ok=True)
-                    p_img.save(os.path.join(p_out, f"{y}.png"), optimize=True)
+                    p_img.save(os.path.join(p_out, f"{y}.png"))
 
-                    # ۲) ابر
                     c_px = sample_grid_mercator(tcc_pct[i], lats, lons, z, x, y)
                     c_img = Image.fromarray(colorize_lut(c_px, CLOUD_STOPS), mode="RGBA")
                     c_out = os.path.join(out_dir, "runs", run_id, step_dir, "clouds", str(z), str(x))
                     os.makedirs(c_out, exist_ok=True)
-                    c_img.save(os.path.join(c_out, f"{y}.png"), optimize=True)
+                    c_img.save(os.path.join(c_out, f"{y}.png"))
 
-                    # ۳) دما
                     t_px = sample_grid_mercator(temp_c[i], lats, lons, z, x, y)
                     t_img = Image.fromarray(colorize_lut(t_px, TEMP_STOPS), mode="RGBA")
                     t_out = os.path.join(out_dir, "runs", run_id, step_dir, "temp", str(z), str(x))
                     os.makedirs(t_out, exist_ok=True)
-                    t_img.save(os.path.join(t_out, f"{y}.png"), optimize=True)
+                    t_img.save(os.path.join(t_out, f"{y}.png"))
 
-                    # ۴) باد
                     w_img = render_wind_tile(u10[i], v10[i], lats, lons, z, x, y)
                     w_out = os.path.join(out_dir, "runs", run_id, step_dir, "wind", str(z), str(x))
                     os.makedirs(w_out, exist_ok=True)
-                    w_img.save(os.path.join(w_out, f"{y}.png"), optimize=True)
+                    w_img.save(os.path.join(w_out, f"{y}.png"))
 
-                    # ۵) فشار (Isobars)
                     pr_img = render_pressure_tile(msl_hpa[i], lats, lons, z, x, y)
                     pr_out = os.path.join(out_dir, "runs", run_id, step_dir, "pressure", str(z), str(x))
                     os.makedirs(pr_out, exist_ok=True)
-                    pr_img.save(os.path.join(pr_out, f"{y}.png"), optimize=True)
+                    pr_img.save(os.path.join(pr_out, f"{y}.png"))
 
         print(f"Rendered step +{step_h:02d}h ({valid_tehran.strftime('%Y-%m-%d %H:%M IRST')})")
 
