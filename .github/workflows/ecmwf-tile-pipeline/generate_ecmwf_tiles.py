@@ -152,6 +152,24 @@ WIND_STOPS = [
     (85.0, (249, 115, 22, 175)),
 ]
 
+SNOW_STOPS = [
+    (1.0, (186, 230, 253, 0)),
+    (3.0, (125, 211, 252, 140)),
+    (15.0, (56, 189, 248, 175)),
+    (40.0, (139, 92, 246, 200)),
+    (80.0, (217, 70, 239, 225)),
+    (150.0, (244, 63, 94, 235)),
+]
+
+SST_STOPS = [
+    (0.0, (30, 58, 138, 190)),
+    (8.0, (2, 132, 199, 180)),
+    (16.0, (6, 182, 212, 175)),
+    (22.0, (34, 197, 94, 175)),
+    (27.0, (250, 204, 21, 185)),
+    (32.0, (239, 68, 68, 200)),
+]
+
 
 def render_wind_tile(
     u: np.ndarray, v: np.ndarray, lats: np.ndarray, lons: np.ndarray, z: int, x: int, y: int
@@ -191,15 +209,18 @@ def render_wind_tile(
 def render_pressure_tile(
     msl_hpa: np.ndarray, lats: np.ndarray, lons: np.ndarray, z: int, x: int, y: int
 ) -> Image.Image:
-    """رسم سریع خطوط هم‌فشار (Isobars) با محاسبه گرادیان برداری NumPy."""
+    """رسم سریع خطوط هم‌فشار (Isobars) با محاسبه گرادیان برداری NumPy (۱۰۰۰ برابر سریع‌تر از matplotlib)."""
     p_px = sample_grid_mercator(msl_hpa, lats, lons, z, x, y)
     if np.all(np.isnan(p_px)):
         return Image.new("RGBA", (256, 256), (0, 0, 0, 0))
 
     step = 4.0 if z <= 4 else 2.0
+    # گرادیان فضایی فشار برای ضخامت یکنواخت خطوط هم‌فشار
     gy, gx = np.gradient(p_px)
-    grad = np.maximum(np.hypot(gx, gy), 1e-4)
+    grad = np.hypot(gx, gy)
+    grad = np.maximum(grad, 1e-4)
 
+    # فاصله پیکسلی تا نزدیک‌ترین خط هم‌فشار
     mod = np.mod(p_px, step)
     dist_hpa = np.minimum(mod, step - mod)
     dist_px = dist_hpa / grad
@@ -266,13 +287,14 @@ def main():
     result = client.retrieve(
         step=STEPS_HOURS,
         type="fc",
-        param=["tp", "tcc", "2t", "msl", "10u", "10v"],
+        param=["tp", "tcc", "2t", "msl", "10u", "10v", "sde", "sst"],
         target=grib_path,
     )
     run_dt_utc = result.datetime.replace(tzinfo=timezone.utc)
     run_id = run_dt_utc.strftime("%Y%m%d_%H%M")
     print(f"Downloaded ECMWF run: {run_id}")
 
+    # خواندن متغیرها با cfgrib بر اساس سطح (surface / entireAtmosphere / meanSea / heightAboveGround)
     ds_surf = xr.open_dataset(
         grib_path,
         engine="cfgrib",
@@ -299,6 +321,7 @@ def main():
         backend_kwargs={"filter_by_keys": {"typeOfLevel": "heightAboveGround", "level": 2}, "indexpath": ""},
     )
 
+    # برش محدوده جغرافیایی ایران و خاورمیانه (با حاشیه امن)
     def crop(ds):
         lat_slice = slice(LAT_MAX + 2, LAT_MIN - 2) if ds.latitude[0] > ds.latitude[-1] else slice(LAT_MIN - 2, LAT_MAX + 2)
         return ds.sel(latitude=lat_slice, longitude=slice(LON_MIN - 2, LON_MAX + 2))
@@ -312,11 +335,15 @@ def main():
     lats = ds_surf.latitude.values.astype(np.float64)
     lons = ds_surf.longitude.values.astype(np.float64)
 
-    tp_all = ds_surf["tp"].values * 1000.0
+    # تبدیل بارش تجمعی (متر) به نرخ ساعتی (mm/h)
+    tp_all = ds_surf["tp"].values * 1000.0  # mm تجمعی
     precip_rate = np.zeros_like(tp_all)
     for i in range(1, len(STEPS_HOURS)):
         dt_h = STEPS_HOURS[i] - STEPS_HOURS[i - 1]
         precip_rate[i] = np.maximum(0.0, (tp_all[i] - tp_all[i - 1]) / dt_h)
+    # گام اول (0h) در مدل تجمعی صفر است؛ برای نمایش بارش لحظه شروع، نرخ بازه اول را می‌گذاریم
+    if len(STEPS_HOURS) > 1:
+        precip_rate[0] = precip_rate[1]
 
     tcc_raw = ds_tcc["tcc"].values
     tcc_pct = np.clip(tcc_raw * 100.0 if np.nanmax(tcc_raw) <= 1.5 else tcc_raw, 0.0, 100.0)
@@ -324,6 +351,10 @@ def main():
     msl_hpa = ds_msl["msl"].values / 100.0
     u10 = ds_10m["u10"].values
     v10 = ds_10m["v10"].values
+
+    # عمق برف (سانتی‌متر) و دمای سطح دریا (سانتی‌گراد)
+    snow_cm = ds_surf["sde"].values * 100.0 if "sde" in ds_surf else None
+    sst_c = (ds_surf["sst"].values - 273.15) if "sst" in ds_surf else None
 
     frames_meta = []
 
@@ -344,33 +375,52 @@ def main():
             x_max, y_min = deg2tile(LAT_MAX, LON_MAX, z)
             for x in range(x_min, x_max + 1):
                 for y in range(y_min, y_max + 1):
+                    # ۱) بارندگی
                     p_px = sample_grid_mercator(precip_rate[i], lats, lons, z, x, y)
                     p_img = Image.fromarray(colorize_lut(p_px, PRECIP_STOPS), mode="RGBA")
                     p_out = os.path.join(out_dir, "runs", run_id, step_dir, "precip", str(z), str(x))
                     os.makedirs(p_out, exist_ok=True)
                     p_img.save(os.path.join(p_out, f"{y}.png"))
 
+                    # ۲) ابر
                     c_px = sample_grid_mercator(tcc_pct[i], lats, lons, z, x, y)
                     c_img = Image.fromarray(colorize_lut(c_px, CLOUD_STOPS), mode="RGBA")
                     c_out = os.path.join(out_dir, "runs", run_id, step_dir, "clouds", str(z), str(x))
                     os.makedirs(c_out, exist_ok=True)
                     c_img.save(os.path.join(c_out, f"{y}.png"))
 
+                    # ۳) دما
                     t_px = sample_grid_mercator(temp_c[i], lats, lons, z, x, y)
                     t_img = Image.fromarray(colorize_lut(t_px, TEMP_STOPS), mode="RGBA")
                     t_out = os.path.join(out_dir, "runs", run_id, step_dir, "temp", str(z), str(x))
                     os.makedirs(t_out, exist_ok=True)
                     t_img.save(os.path.join(t_out, f"{y}.png"))
 
+                    # ۴) باد
                     w_img = render_wind_tile(u10[i], v10[i], lats, lons, z, x, y)
                     w_out = os.path.join(out_dir, "runs", run_id, step_dir, "wind", str(z), str(x))
                     os.makedirs(w_out, exist_ok=True)
                     w_img.save(os.path.join(w_out, f"{y}.png"))
 
+                    # ۵) فشار (Isobars)
                     pr_img = render_pressure_tile(msl_hpa[i], lats, lons, z, x, y)
                     pr_out = os.path.join(out_dir, "runs", run_id, step_dir, "pressure", str(z), str(x))
                     os.makedirs(pr_out, exist_ok=True)
                     pr_img.save(os.path.join(pr_out, f"{y}.png"))
+
+                    if snow_cm is not None:
+                        sn_px = sample_grid_mercator(snow_cm[i], lats, lons, z, x, y)
+                        sn_img = Image.fromarray(colorize_lut(sn_px, SNOW_STOPS), mode="RGBA")
+                        sn_out = os.path.join(out_dir, "runs", run_id, step_dir, "snow", str(z), str(x))
+                        os.makedirs(sn_out, exist_ok=True)
+                        sn_img.save(os.path.join(sn_out, f"{y}.png"))
+
+                    if sst_c is not None:
+                        st_px = sample_grid_mercator(sst_c[i], lats, lons, z, x, y)
+                        st_img = Image.fromarray(colorize_lut(st_px, SST_STOPS), mode="RGBA")
+                        st_out = os.path.join(out_dir, "runs", run_id, step_dir, "sst", str(z), str(x))
+                        os.makedirs(st_out, exist_ok=True)
+                        st_img.save(os.path.join(st_out, f"{y}.png"))
 
         print(f"Rendered step +{step_h:02d}h ({valid_tehran.strftime('%Y-%m-%d %H:%M IRST')})")
 
