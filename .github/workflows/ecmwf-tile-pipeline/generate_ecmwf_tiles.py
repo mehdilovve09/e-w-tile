@@ -226,7 +226,7 @@ def fetch_marine_sst_grid() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
         coords = [(round(float(la), 2), round(float(lo), 2)) for la in m_lats for lo in m_lons]
 
         all_items = []
-        chunk_size = 200
+        chunk_size = 60
         for idx in range(0, len(coords), chunk_size):
             chunk = coords[idx : idx + chunk_size]
             lat_s = ",".join(str(c[0]) for c in chunk)
@@ -238,7 +238,7 @@ def fetch_marine_sst_grid() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
                 f"&timeformat=unixtime&forecast_days=4&timezone=UTC"
             )
             req = urllib.request.Request(url, headers={"User-Agent": "ECMWF-Tile-Gen/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if isinstance(data, list):
                     all_items.extend(data)
@@ -359,6 +359,7 @@ def main():
     u10 = vars_map["u10"]["u10"].values
     v10 = vars_map["v10"]["v10"].values
 
+    # عمق برف (sd در ECMWF معادل آب برف بر حسب متر است؛ ضربدر 1000 تقریباً معادل سانتی‌متر برف)
     if "sde" in vars_map:
         snow_cm = vars_map["sde"]["sde"].values * 100.0
     elif "sd" in vars_map:
