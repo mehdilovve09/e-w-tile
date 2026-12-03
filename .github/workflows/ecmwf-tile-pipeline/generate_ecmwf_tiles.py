@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 تبدیل داده‌های خام مدل اروپایی ECMWF OpenData (IFS 0.25°)
-به تایل‌های استاندارد Web Mercator (z/x/y PNG 256x256)
+و دمای سطح دریا (Open-Meteo Marine) به تایل‌های استاندارد Web Mercator (z/x/y PNG 256x256)
 و آپلود مستقیم به Cloudflare R2 (با تایم‌زون رسمی ایران Asia/Tehran).
 """
 
@@ -10,22 +10,21 @@ import math
 import os
 import shutil
 import tempfile
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
 import boto3
+import cfgrib
 import numpy as np
 import xarray as xr
 from ecmwf.opendata import Client
 from PIL import Image, ImageDraw
 
-# محدوده جغرافیایی خاورمیانه و ایران
 LAT_MIN, LAT_MAX = 15.0, 48.0
 LON_MIN, LON_MAX = 30.0, 72.0
 
-# سطوح زوم (۳ تا ۶ بسیار سریع و باکیفیت برای نمای کشور و منطقه)
 ZOOM_LEVELS = [3, 4, 5, 6]
-# گام‌های پیش‌بینی ساعتی (۰ تا ۷۲ ساعت با گام ۳ ساعته ECMWF)
 STEPS_HOURS = list(range(0, 75, 3))
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
@@ -39,15 +38,6 @@ def deg2tile(lat_deg: float, lon_deg: float, zoom: int) -> tuple[int, int]:
     return xtile, ytile
 
 
-def tile_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:
-    n = 2.0 ** z
-    lon_w = x / n * 360.0 - 180.0
-    lon_e = (x + 1) / n * 360.0 - 180.0
-    lat_n = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n))))
-    lat_s = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 1) / n))))
-    return lat_s, lat_n, lon_w, lon_e
-
-
 def sample_grid_mercator(
     field: np.ndarray,
     lats: np.ndarray,
@@ -57,7 +47,6 @@ def sample_grid_mercator(
     y: int,
     size: int = 256,
 ) -> np.ndarray:
-    """نمونه‌برداری دوخطی دقیق از آرایه ECMWF روی پیکسل‌های Web Mercator تایل 256x256."""
     n = 2.0 ** z
     px = np.arange(size, dtype=np.float64) + 0.5
     py = np.arange(size, dtype=np.float64) + 0.5
@@ -66,7 +55,6 @@ def sample_grid_mercator(
     y_norm = y + py / size
     lat_grid = np.degrees(np.arctan(np.sinh(math.pi * (1.0 - 2.0 * y_norm / n))))
 
-    # اطمینان از صعودی بودن محورها برای اندیس‌گذاری
     if lats[0] > lats[-1]:
         lats = lats[::-1]
         field = field[::-1, :]
@@ -101,7 +89,6 @@ def sample_grid_mercator(
 
 
 def colorize_lut(val: np.ndarray, stops: list[tuple[float, tuple[int, int, int, int]]]) -> np.ndarray:
-    """رنگ‌آمیزی سریع آرایه عددی با جدول پیوسته RGBA."""
     h, w = val.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     valid = ~np.isnan(val)
@@ -181,7 +168,6 @@ def render_wind_tile(
     img = Image.fromarray(rgba, mode="RGBA")
     draw = ImageDraw.Draw(img)
 
-    # رسم فلش‌های جهت باد روی پیکسل‌های تایل
     step = 64
     for py in range(32, 256, step):
         for px in range(32, 256, step):
@@ -194,7 +180,7 @@ def render_wind_tile(
             if mag < 1e-3:
                 continue
             dx = uu / mag
-            dy = -vv / mag  # محور Y تصویر رو به پایین است
+            dy = -vv / mag
             x0, y0 = px - dx * 9, py - dy * 9
             x1, y1 = px + dx * 9, py + dy * 9
             draw.line((x0, y0, x1, y1), fill=(30, 41, 59, 215), width=2)
@@ -209,18 +195,14 @@ def render_wind_tile(
 def render_pressure_tile(
     msl_hpa: np.ndarray, lats: np.ndarray, lons: np.ndarray, z: int, x: int, y: int
 ) -> Image.Image:
-    """رسم سریع خطوط هم‌فشار (Isobars) با محاسبه گرادیان برداری NumPy (۱۰۰۰ برابر سریع‌تر از matplotlib)."""
     p_px = sample_grid_mercator(msl_hpa, lats, lons, z, x, y)
     if np.all(np.isnan(p_px)):
         return Image.new("RGBA", (256, 256), (0, 0, 0, 0))
 
     step = 4.0 if z <= 4 else 2.0
-    # گرادیان فضایی فشار برای ضخامت یکنواخت خطوط هم‌فشار
     gy, gx = np.gradient(p_px)
-    grad = np.hypot(gx, gy)
-    grad = np.maximum(grad, 1e-4)
+    grad = np.maximum(np.hypot(gx, gy), 1e-4)
 
-    # فاصله پیکسلی تا نزدیک‌ترین خط هم‌فشار
     mod = np.mod(p_px, step)
     dist_hpa = np.minimum(mod, step - mod)
     dist_px = dist_hpa / grad
@@ -234,6 +216,55 @@ def render_pressure_tile(
     rgba[..., 2] = 59
     rgba[..., 3] = alpha
     return Image.fromarray(rgba, mode="RGBA")
+
+
+def fetch_marine_sst_grid() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """دریافت شبکه دمای سطح آب دریاها از Open-Meteo Marine (فقط روی آب‌ها مقدار دارد)."""
+    try:
+        m_lats = np.arange(LAT_MIN, LAT_MAX + 0.1, 1.5)
+        m_lons = np.arange(LON_MIN, LON_MAX + 0.1, 1.5)
+        coords = [(round(float(la), 2), round(float(lo), 2)) for la in m_lats for lo in m_lons]
+
+        all_items = []
+        chunk_size = 200
+        for idx in range(0, len(coords), chunk_size):
+            chunk = coords[idx : idx + chunk_size]
+            lat_s = ",".join(str(c[0]) for c in chunk)
+            lon_s = ",".join(str(c[1]) for c in chunk)
+            url = (
+                f"https://marine-api.open-meteo.com/v1/marine"
+                f"?latitude={lat_s}&longitude={lon_s}"
+                f"&hourly=sea_surface_temperature&temporal_resolution=hourly_3"
+                f"&timeformat=unixtime&forecast_days=4&timezone=UTC"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "ECMWF-Tile-Gen/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, list):
+                    all_items.extend(data)
+                else:
+                    all_items.append(data)
+
+        if not all_items:
+            return None
+
+        times = np.array(all_items[0]["hourly"]["time"], dtype=np.int64)
+        grid = np.full((len(times), len(m_lats), len(m_lons)), np.nan, dtype=np.float64)
+
+        for p_idx, item in enumerate(all_items):
+            r = p_idx // len(m_lons)
+            c = p_idx % len(m_lons)
+            arr = item.get("hourly", {}).get("sea_surface_temperature")
+            if arr:
+                for t_idx, val in enumerate(arr):
+                    if val is not None and t_idx < len(times):
+                        grid[t_idx, r, c] = float(val)
+
+        print(f"Fetched Marine SST grid: {len(m_lats)}x{len(m_lons)}, {len(times)} steps")
+        return times, m_lats, m_lons, grid
+    except Exception as e:
+        print(f"Warning: Marine SST fetch failed: {e}")
+        return None
 
 
 def upload_directory_to_r2(local_dir: str, prefix: str) -> None:
@@ -287,122 +318,107 @@ def main():
     result = client.retrieve(
         step=STEPS_HOURS,
         type="fc",
-        param=["tp", "tcc", "2t", "msl", "10u", "10v", "sde", "sst"],
+        param=["tp", "tcc", "2t", "msl", "10u", "10v", "sd"],
         target=grib_path,
     )
     run_dt_utc = result.datetime.replace(tzinfo=timezone.utc)
     run_id = run_dt_utc.strftime("%Y%m%d_%H%M")
     print(f"Downloaded ECMWF run: {run_id}")
 
-    # خواندن متغیرها با cfgrib بر اساس سطح (surface / entireAtmosphere / meanSea / heightAboveGround)
-    ds_surf = xr.open_dataset(
-        grib_path,
-        engine="cfgrib",
-        backend_kwargs={"filter_by_keys": {"typeOfLevel": "surface"}, "indexpath": ""},
-    )
-    ds_tcc = xr.open_dataset(
-        grib_path,
-        engine="cfgrib",
-        backend_kwargs={"filter_by_keys": {"typeOfLevel": "entireAtmosphere"}, "indexpath": ""},
-    )
-    ds_msl = xr.open_dataset(
-        grib_path,
-        engine="cfgrib",
-        backend_kwargs={"filter_by_keys": {"typeOfLevel": "meanSea"}, "indexpath": ""},
-    )
-    ds_10m = xr.open_dataset(
-        grib_path,
-        engine="cfgrib",
-        backend_kwargs={"filter_by_keys": {"typeOfLevel": "heightAboveGround", "level": 10}, "indexpath": ""},
-    )
-    ds_2m = xr.open_dataset(
-        grib_path,
-        engine="cfgrib",
-        backend_kwargs={"filter_by_keys": {"typeOfLevel": "heightAboveGround", "level": 2}, "indexpath": ""},
-    )
-
-    # برش محدوده جغرافیایی ایران و خاورمیانه (با حاشیه امن)
     def crop(ds):
         lat_slice = slice(LAT_MAX + 2, LAT_MIN - 2) if ds.latitude[0] > ds.latitude[-1] else slice(LAT_MIN - 2, LAT_MAX + 2)
         return ds.sel(latitude=lat_slice, longitude=slice(LON_MIN - 2, LON_MAX + 2))
 
-    ds_surf = crop(ds_surf)
-    ds_tcc = crop(ds_tcc)
-    ds_msl = crop(ds_msl)
-    ds_10m = crop(ds_10m)
-    ds_2m = crop(ds_2m)
+    # جستجوی خودکار همه متغیرها در تمام سطوح GRIB2
+    all_ds = cfgrib.open_datasets(grib_path, backend_kwargs={"indexpath": ""})
+    vars_map = {}
+    for ds in all_ds:
+        cropped = crop(ds)
+        for vname in cropped.data_vars:
+            if vname not in vars_map:
+                vars_map[vname] = cropped
 
-    lats = ds_surf.latitude.values.astype(np.float64)
-    lons = ds_surf.longitude.values.astype(np.float64)
+    print(f"Available GRIB variables: {list(vars_map.keys())}")
 
-    # تبدیل بارش تجمعی (متر) به نرخ ساعتی (mm/h)
-    tp_all = ds_surf["tp"].values * 1000.0  # mm تجمعی
+    ds_tp = vars_map["tp"]
+    lats = ds_tp.latitude.values.astype(np.float64)
+    lons = ds_tp.longitude.values.astype(np.float64)
+
+    tp_all = ds_tp["tp"].values * 1000.0
     precip_rate = np.zeros_like(tp_all)
     for i in range(1, len(STEPS_HOURS)):
         dt_h = STEPS_HOURS[i] - STEPS_HOURS[i - 1]
         precip_rate[i] = np.maximum(0.0, (tp_all[i] - tp_all[i - 1]) / dt_h)
-    # گام اول (0h) در مدل تجمعی صفر است؛ برای نمایش بارش لحظه شروع، نرخ بازه اول را می‌گذاریم
     if len(STEPS_HOURS) > 1:
         precip_rate[0] = precip_rate[1]
 
-    tcc_raw = ds_tcc["tcc"].values
+    tcc_raw = vars_map["tcc"]["tcc"].values
     tcc_pct = np.clip(tcc_raw * 100.0 if np.nanmax(tcc_raw) <= 1.5 else tcc_raw, 0.0, 100.0)
-    temp_c = ds_2m["t2m"].values - 273.15
-    msl_hpa = ds_msl["msl"].values / 100.0
-    u10 = ds_10m["u10"].values
-    v10 = ds_10m["v10"].values
+    temp_c = vars_map["t2m"]["t2m"].values - 273.15
+    msl_hpa = vars_map["msl"]["msl"].values / 100.0
+    u10 = vars_map["u10"]["u10"].values
+    v10 = vars_map["v10"]["v10"].values
 
-    # عمق برف (سانتی‌متر) و دمای سطح دریا (سانتی‌گراد)
-    snow_cm = ds_surf["sde"].values * 100.0 if "sde" in ds_surf else None
-    sst_c = (ds_surf["sst"].values - 273.15) if "sst" in ds_surf else None
+    if "sde" in vars_map:
+        snow_cm = vars_map["sde"]["sde"].values * 100.0
+    elif "sd" in vars_map:
+        snow_cm = vars_map["sd"]["sd"].values * 1000.0
+    else:
+        snow_cm = None
+
+    marine_sst = fetch_marine_sst_grid()
 
     frames_meta = []
 
     for i, step_h in enumerate(STEPS_HOURS):
         valid_utc = run_dt_utc + timedelta(hours=step_h)
+        valid_epoch = int(valid_utc.timestamp())
         valid_tehran = valid_utc.astimezone(TEHRAN_TZ)
         step_dir = f"s{step_h:03d}"
 
         frames_meta.append({
             "step": step_h,
-            "time_epoch": int(valid_utc.timestamp()),
+            "time_epoch": valid_epoch,
             "tehran_iso": valid_tehran.isoformat(),
             "path": f"runs/{run_id}/{step_dir}",
         })
+
+        sst_field = None
+        sst_lats = None
+        sst_lons = None
+        if marine_sst is not None:
+            m_times, sst_lats, sst_lons, m_grid = marine_sst
+            m_idx = int(np.argmin(np.abs(m_times - valid_epoch)))
+            sst_field = m_grid[m_idx]
 
         for z in ZOOM_LEVELS:
             x_min, y_max = deg2tile(LAT_MIN, LON_MIN, z)
             x_max, y_min = deg2tile(LAT_MAX, LON_MAX, z)
             for x in range(x_min, x_max + 1):
                 for y in range(y_min, y_max + 1):
-                    # ۱) بارندگی
                     p_px = sample_grid_mercator(precip_rate[i], lats, lons, z, x, y)
                     p_img = Image.fromarray(colorize_lut(p_px, PRECIP_STOPS), mode="RGBA")
                     p_out = os.path.join(out_dir, "runs", run_id, step_dir, "precip", str(z), str(x))
                     os.makedirs(p_out, exist_ok=True)
                     p_img.save(os.path.join(p_out, f"{y}.png"))
 
-                    # ۲) ابر
                     c_px = sample_grid_mercator(tcc_pct[i], lats, lons, z, x, y)
                     c_img = Image.fromarray(colorize_lut(c_px, CLOUD_STOPS), mode="RGBA")
                     c_out = os.path.join(out_dir, "runs", run_id, step_dir, "clouds", str(z), str(x))
                     os.makedirs(c_out, exist_ok=True)
                     c_img.save(os.path.join(c_out, f"{y}.png"))
 
-                    # ۳) دما
                     t_px = sample_grid_mercator(temp_c[i], lats, lons, z, x, y)
                     t_img = Image.fromarray(colorize_lut(t_px, TEMP_STOPS), mode="RGBA")
                     t_out = os.path.join(out_dir, "runs", run_id, step_dir, "temp", str(z), str(x))
                     os.makedirs(t_out, exist_ok=True)
                     t_img.save(os.path.join(t_out, f"{y}.png"))
 
-                    # ۴) باد
                     w_img = render_wind_tile(u10[i], v10[i], lats, lons, z, x, y)
                     w_out = os.path.join(out_dir, "runs", run_id, step_dir, "wind", str(z), str(x))
                     os.makedirs(w_out, exist_ok=True)
                     w_img.save(os.path.join(w_out, f"{y}.png"))
 
-                    # ۵) فشار (Isobars)
                     pr_img = render_pressure_tile(msl_hpa[i], lats, lons, z, x, y)
                     pr_out = os.path.join(out_dir, "runs", run_id, step_dir, "pressure", str(z), str(x))
                     os.makedirs(pr_out, exist_ok=True)
@@ -415,8 +431,8 @@ def main():
                         os.makedirs(sn_out, exist_ok=True)
                         sn_img.save(os.path.join(sn_out, f"{y}.png"))
 
-                    if sst_c is not None:
-                        st_px = sample_grid_mercator(sst_c[i], lats, lons, z, x, y)
+                    if sst_field is not None:
+                        st_px = sample_grid_mercator(sst_field, sst_lats, sst_lons, z, x, y)
                         st_img = Image.fromarray(colorize_lut(st_px, SST_STOPS), mode="RGBA")
                         st_out = os.path.join(out_dir, "runs", run_id, step_dir, "sst", str(z), str(x))
                         os.makedirs(st_out, exist_ok=True)
