@@ -36,12 +36,13 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
         run: |
-          if [ -f "generate_ecmwf_tiles.py" ]; then
-            python generate_ecmwf_tiles.py
+          if [ -f ".github/workflows/ecmwf-tile-pipeline/generate_ecmwf_tiles.py" ]; then
+            python .github/workflows/ecmwf-tile-pipeline/generate_ecmwf_tiles.py
           elif [ -f "ecmwf-tile-pipeline/generate_ecmwf_tiles.py" ]; then
             python ecmwf-tile-pipeline/generate_ecmwf_tiles.py
+          elif [ -f "generate_ecmwf_tiles.py" ]; then
+            python generate_ecmwf_tiles.py
           else
             echo "generate_ecmwf_tiles.py not found!"
-            ls -la
             exit 1
           fi
