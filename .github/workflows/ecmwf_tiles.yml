@@ -2,13 +2,14 @@ name: Generate ECMWF Weather Tiles to Cloudflare R2
 
 on:
   schedule:
-    - cron: '37 2,8,14,20 * * *'
+    # هر ۱۲ ساعت یک‌بار پس از انتشار کامل سیکل‌های اصلی 00z و 12z (۱۱:۰۵ و ۲۳:۰۵ به وقت ایران)
+    - cron: '35 7,19 * * *'
   workflow_dispatch:
 
 jobs:
   build-and-upload-tiles:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -27,7 +28,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
-          pip install "ecmwf-opendata>=0.3.3" "xarray>=2024.1.0" "cfgrib>=0.9.10" "numpy>=1.26.0" "Pillow>=10.2.0" "boto3>=1.34.0"
+          pip install -r ecmwf-tile-pipeline/requirements.txt
 
       - name: Download ECMWF OpenData, render tiles & upload to R2
         env:
@@ -35,14 +36,4 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-        run: |
-          if [ -f ".github/workflows/ecmwf-tile-pipeline/generate_ecmwf_tiles.py" ]; then
-            python .github/workflows/ecmwf-tile-pipeline/generate_ecmwf_tiles.py
-          elif [ -f "ecmwf-tile-pipeline/generate_ecmwf_tiles.py" ]; then
-            python ecmwf-tile-pipeline/generate_ecmwf_tiles.py
-          elif [ -f "generate_ecmwf_tiles.py" ]; then
-            python generate_ecmwf_tiles.py
-          else
-            echo "generate_ecmwf_tiles.py not found!"
-            exit 1
-          fi
+        run: python ecmwf-tile-pipeline/generate_ecmwf_tiles.py
