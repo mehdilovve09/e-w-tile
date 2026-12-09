@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 تبدیل داده‌های خام مدل اروپایی ECMWF OpenData (IFS 0.25°)
-و دمای سطح دریا (Open-Meteo Marine) به تایل‌های استاندارد Web Mercator (z/x/y PNG 256x256)
+به تایل‌های استاندارد Web Mercator (z/x/y PNG 256x256)
 و آپلود مستقیم به Cloudflare R2 (با تایم‌زون رسمی ایران Asia/Tehran).
 """
 
@@ -10,7 +10,6 @@ import math
 import os
 import shutil
 import tempfile
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
@@ -25,7 +24,8 @@ LAT_MIN, LAT_MAX = 15.0, 48.0
 LON_MIN, LON_MAX = 30.0, 72.0
 
 ZOOM_LEVELS = [3, 4, 5, 6]
-STEPS_HOURS = list(range(0, 75, 3))
+# ۳ روز اول هر ۳ ساعت (۰..۷۲) + ۴ روز بعدی هر ۶ ساعت (۷۸..۱۶۸) = ۷ روز (۴۱ فریم)
+STEPS_HOURS = list(range(0, 75, 3)) + list(range(78, 174, 6))
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
@@ -148,14 +148,14 @@ SNOW_STOPS = [
     (150.0, (244, 63, 94, 235)),
 ]
 
-SST_STOPS = [
-    (0.0, (30, 58, 138, 190)),
-    (8.0, (2, 132, 199, 180)),
-    (16.0, (6, 182, 212, 175)),
-    (22.0, (34, 197, 94, 175)),
-    (27.0, (250, 204, 21, 185)),
-    (32.0, (239, 68, 68, 200)),
-]
+
+def save_tile_if_non_empty(img: Image.Image, out_dir: str, filename: str) -> bool:
+    """ذخیره تایل فقط در صورت داشتن حداقل یک پیکسل غیرشفاف (بدون افت دقت)."""
+    if img.getchannel("A").getbbox() is None:
+        return False
+    os.makedirs(out_dir, exist_ok=True)
+    img.save(os.path.join(out_dir, filename))
+    return True
 
 
 def render_wind_tile(
@@ -216,55 +216,6 @@ def render_pressure_tile(
     rgba[..., 2] = 59
     rgba[..., 3] = alpha
     return Image.fromarray(rgba, mode="RGBA")
-
-
-def fetch_marine_sst_grid() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """دریافت شبکه دمای سطح آب دریاها از Open-Meteo Marine (فقط روی آب‌ها مقدار دارد)."""
-    try:
-        m_lats = np.arange(LAT_MIN, LAT_MAX + 0.1, 1.5)
-        m_lons = np.arange(LON_MIN, LON_MAX + 0.1, 1.5)
-        coords = [(round(float(la), 2), round(float(lo), 2)) for la in m_lats for lo in m_lons]
-
-        all_items = []
-        chunk_size = 60
-        for idx in range(0, len(coords), chunk_size):
-            chunk = coords[idx : idx + chunk_size]
-            lat_s = ",".join(str(c[0]) for c in chunk)
-            lon_s = ",".join(str(c[1]) for c in chunk)
-            url = (
-                f"https://marine-api.open-meteo.com/v1/marine"
-                f"?latitude={lat_s}&longitude={lon_s}"
-                f"&hourly=sea_surface_temperature&temporal_resolution=hourly_3"
-                f"&timeformat=unixtime&forecast_days=4&timezone=UTC"
-            )
-            req = urllib.request.Request(url, headers={"User-Agent": "ECMWF-Tile-Gen/1.0"})
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if isinstance(data, list):
-                    all_items.extend(data)
-                else:
-                    all_items.append(data)
-
-        if not all_items:
-            return None
-
-        times = np.array(all_items[0]["hourly"]["time"], dtype=np.int64)
-        grid = np.full((len(times), len(m_lats), len(m_lons)), np.nan, dtype=np.float64)
-
-        for p_idx, item in enumerate(all_items):
-            r = p_idx // len(m_lons)
-            c = p_idx % len(m_lons)
-            arr = item.get("hourly", {}).get("sea_surface_temperature")
-            if arr:
-                for t_idx, val in enumerate(arr):
-                    if val is not None and t_idx < len(times):
-                        grid[t_idx, r, c] = float(val)
-
-        print(f"Fetched Marine SST grid: {len(m_lats)}x{len(m_lons)}, {len(times)} steps")
-        return times, m_lats, m_lons, grid
-    except Exception as e:
-        print(f"Warning: Marine SST fetch failed: {e}")
-        return None
 
 
 def upload_directory_to_r2(local_dir: str, prefix: str) -> None:
@@ -367,9 +318,9 @@ def main():
     else:
         snow_cm = None
 
-    marine_sst = fetch_marine_sst_grid()
-
     frames_meta = []
+    saved_tiles = 0
+    skipped_tiles = 0
 
     for i, step_h in enumerate(STEPS_HOURS):
         valid_utc = run_dt_utc + timedelta(hours=step_h)
@@ -384,62 +335,63 @@ def main():
             "path": f"runs/{run_id}/{step_dir}",
         })
 
-        sst_field = None
-        sst_lats = None
-        sst_lons = None
-        if marine_sst is not None:
-            m_times, sst_lats, sst_lons, m_grid = marine_sst
-            m_idx = int(np.argmin(np.abs(m_times - valid_epoch)))
-            sst_field = m_grid[m_idx]
-
         for z in ZOOM_LEVELS:
             x_min, y_max = deg2tile(LAT_MIN, LON_MIN, z)
             x_max, y_min = deg2tile(LAT_MAX, LON_MAX, z)
             for x in range(x_min, x_max + 1):
                 for y in range(y_min, y_max + 1):
+                    fname = f"{y}.png"
+
                     p_px = sample_grid_mercator(precip_rate[i], lats, lons, z, x, y)
                     p_img = Image.fromarray(colorize_lut(p_px, PRECIP_STOPS), mode="RGBA")
                     p_out = os.path.join(out_dir, "runs", run_id, step_dir, "precip", str(z), str(x))
-                    os.makedirs(p_out, exist_ok=True)
-                    p_img.save(os.path.join(p_out, f"{y}.png"))
+                    if save_tile_if_non_empty(p_img, p_out, fname):
+                        saved_tiles += 1
+                    else:
+                        skipped_tiles += 1
 
                     c_px = sample_grid_mercator(tcc_pct[i], lats, lons, z, x, y)
                     c_img = Image.fromarray(colorize_lut(c_px, CLOUD_STOPS), mode="RGBA")
                     c_out = os.path.join(out_dir, "runs", run_id, step_dir, "clouds", str(z), str(x))
-                    os.makedirs(c_out, exist_ok=True)
-                    c_img.save(os.path.join(c_out, f"{y}.png"))
+                    if save_tile_if_non_empty(c_img, c_out, fname):
+                        saved_tiles += 1
+                    else:
+                        skipped_tiles += 1
 
                     t_px = sample_grid_mercator(temp_c[i], lats, lons, z, x, y)
                     t_img = Image.fromarray(colorize_lut(t_px, TEMP_STOPS), mode="RGBA")
                     t_out = os.path.join(out_dir, "runs", run_id, step_dir, "temp", str(z), str(x))
-                    os.makedirs(t_out, exist_ok=True)
-                    t_img.save(os.path.join(t_out, f"{y}.png"))
+                    if save_tile_if_non_empty(t_img, t_out, fname):
+                        saved_tiles += 1
+                    else:
+                        skipped_tiles += 1
 
                     w_img = render_wind_tile(u10[i], v10[i], lats, lons, z, x, y)
                     w_out = os.path.join(out_dir, "runs", run_id, step_dir, "wind", str(z), str(x))
-                    os.makedirs(w_out, exist_ok=True)
-                    w_img.save(os.path.join(w_out, f"{y}.png"))
+                    if save_tile_if_non_empty(w_img, w_out, fname):
+                        saved_tiles += 1
+                    else:
+                        skipped_tiles += 1
 
                     pr_img = render_pressure_tile(msl_hpa[i], lats, lons, z, x, y)
                     pr_out = os.path.join(out_dir, "runs", run_id, step_dir, "pressure", str(z), str(x))
-                    os.makedirs(pr_out, exist_ok=True)
-                    pr_img.save(os.path.join(pr_out, f"{y}.png"))
+                    if save_tile_if_non_empty(pr_img, pr_out, fname):
+                        saved_tiles += 1
+                    else:
+                        skipped_tiles += 1
 
                     if snow_cm is not None:
                         sn_px = sample_grid_mercator(snow_cm[i], lats, lons, z, x, y)
                         sn_img = Image.fromarray(colorize_lut(sn_px, SNOW_STOPS), mode="RGBA")
                         sn_out = os.path.join(out_dir, "runs", run_id, step_dir, "snow", str(z), str(x))
-                        os.makedirs(sn_out, exist_ok=True)
-                        sn_img.save(os.path.join(sn_out, f"{y}.png"))
+                        if save_tile_if_non_empty(sn_img, sn_out, fname):
+                            saved_tiles += 1
+                        else:
+                            skipped_tiles += 1
 
-                    if sst_field is not None:
-                        st_px = sample_grid_mercator(sst_field, sst_lats, sst_lons, z, x, y)
-                        st_img = Image.fromarray(colorize_lut(st_px, SST_STOPS), mode="RGBA")
-                        st_out = os.path.join(out_dir, "runs", run_id, step_dir, "sst", str(z), str(x))
-                        os.makedirs(st_out, exist_ok=True)
-                        st_img.save(os.path.join(st_out, f"{y}.png"))
+        print(f"Rendered step +{step_h:03d}h ({valid_tehran.strftime('%Y-%m-%d %H:%M IRST')})")
 
-        print(f"Rendered step +{step_h:02d}h ({valid_tehran.strftime('%Y-%m-%d %H:%M IRST')})")
+    print(f"Tile summary: saved={saved_tiles}, skipped_empty={skipped_tiles}")
 
     manifest = {
         "model": "ECMWF-IFS-0.25",
